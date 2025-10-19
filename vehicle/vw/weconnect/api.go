@@ -19,6 +19,7 @@ const BaseURL = "https://emea.bff.cariad.digital/vehicle/v1"
 // API is an api.Vehicle implementation for VW ID cars
 type API struct {
 	*request.Helper
+	log *util.Logger
 }
 
 // Actions and action values
@@ -37,6 +38,7 @@ const (
 func NewAPI(log *util.Logger, ts oauth2.TokenSource) *API {
 	v := &API{
 		Helper: request.NewHelper(log),
+		log:    util.NewLogger("vw-id-api"),
 	}
 
 	v.Client.Transport = &oauth2.Transport{
@@ -55,6 +57,7 @@ func (v *API) Vehicles() ([]Vehicle, error) {
 	req, err := request.New(http.MethodGet, uri, nil, request.AcceptJSON)
 
 	if err == nil {
+		v.log.INFO.Printf("API call: %s %s", http.MethodGet, uri)
 		err = v.DoJSON(req, &res)
 	}
 
@@ -69,6 +72,7 @@ func (v *API) Status(vin string) (res Status, err error) {
 	req, err := request.New(http.MethodGet, uri, nil, request.AcceptJSON)
 
 	if err == nil {
+		v.log.INFO.Printf("API call: %s %s", http.MethodGet, uri)
 		err = v.DoJSON(req, &res)
 	}
 
@@ -82,6 +86,7 @@ func (v *API) ParkingPosition(vin string) (ParkingPosition, error) {
 
 	req, err := request.New(http.MethodGet, uri, nil, request.AcceptJSON)
 	if err == nil {
+		v.log.INFO.Printf("API call: %s %s", http.MethodGet, uri)
 		err = v.DoJSON(req, &res)
 	}
 
@@ -95,6 +100,7 @@ func (v *API) Action(vin, action, value string) error {
 	req, err := request.New(http.MethodPost, uri, nil, request.AcceptJSON)
 
 	if err == nil {
+		v.log.INFO.Printf("API call: %s %s", http.MethodPost, uri)
 		var res any
 		err = v.DoJSON(req, &res)
 	}
@@ -112,6 +118,7 @@ func (v *API) Any(uri, vin string) (any, error) {
 
 	var res any
 	if err == nil {
+		v.log.INFO.Printf("API call: %s %s", http.MethodGet, uri)
 		err = v.DoJSON(req, &res)
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"slices"
@@ -27,8 +28,9 @@ var (
 	eta          = float32(0.9)  // efficiency of the battery charging/discharging
 	batteryPower = float32(6000) // default power of the battery in W
 
-	updated time.Time
-	mu      atomic.Uint32
+	previousRunStartTime time.Time
+	updated              time.Time
+	mu                   atomic.Uint32
 )
 
 type batteryType string
@@ -53,16 +55,95 @@ type responseDetails struct {
 
 const slotsPerHour = float64(time.Hour / tariff.SlotDuration)
 
+// decodeChargingIntent extracts the charging intent from the 4th decimal place
+// of a power value. This is a steganography hack to transmit intent without
+// changing the API structure.
+//
+// Intent encoding:
+// - 0: PASSIVE (no active control) → ModeOff
+// - 1: CHARGE (active charging) → ModeNow (fast charging)
+// - 2: PV_SURPLUS (charge from PV surplus only) → ModePV
+// - 3: DISCHARGE_TO_GRID (discharge to export to grid) → ModeOff
+//
+// Returns the clean value (without intent encoding) and the intent digit (0-3).
+func decodeChargingIntent(encodedValueWh float32) (cleanValueWh float32, intent int) {
+	// Round to 4 decimal places to get the encoded value cleanly
+	rounded := float64(math.Round(float64(encodedValueWh)*10000) / 10000)
+
+	// Extract the 4th decimal digit
+	// Multiply by 10000 to shift 4 decimal places, take modulo 10 to get last digit
+	fourthDecimal := int(math.Round(rounded*10000)) % 10
+
+	// Clean value by rounding to 3 decimals
+	cleanValueWh = float32(math.Round(float64(encodedValueWh)*1000) / 1000)
+
+	return cleanValueWh, fourthDecimal
+}
+
+// intentToChargeMode maps the decoded intent digit to an evcc charge mode
+func intentToChargeMode(intent int) api.ChargeMode {
+	switch intent {
+	case 1: // CHARGE
+		return api.ModeNow // Fast charging
+	case 2: // PV_SURPLUS
+		return api.ModePV // PV surplus charging
+	case 0, 3: // PASSIVE or DISCHARGE_TO_GRID
+		return api.ModeOff // Turn off
+	default:
+		return api.ModeOff // Default to off for unknown intents
+	}
+}
+
+// applyChargingIntent decodes the charging intent from the optimization result
+// and applies the appropriate charge mode to loadpoints for the current quarter-hour.
+func (site *Site) applyChargingIntent(result *evopt.OptimizationResult, submittedLoadpoints []loadpoint.API) {
+	if result == nil || len(result.Batteries) == 0 {
+		return
+	}
+
+	// Process each battery in the optimization result
+	for i, battery := range result.Batteries {
+		if len(battery.ChargingPower) == 0 {
+			continue
+		}
+
+		// Decode intent from the first timestep (current quarter-hour)
+		_, intent := decodeChargingIntent(battery.ChargingPower[0])
+		mode := intentToChargeMode(intent)
+		site.log.INFO.Printf("optimizer: battery[%d] intent: %d, mode: %s", i, intent, mode)
+
+		// We rely on the order of batteries returned to match the submitted loadpoints and batteries:
+
+		// Find the corresponding loadpoint by matching battery details
+		if i < len(submittedLoadpoints) {
+			// Find the loadpoint by title
+			submittedLoadpoint := submittedLoadpoints[i]
+			site.log.INFO.Printf("optimizer: setting loadpoint '%s' mode to %s (intent: %d)",
+				submittedLoadpoint.GetTitle(), mode, intent)
+			submittedLoadpoint.SetMode(mode)
+		}
+		// we are currently not yet supporting batteries that are not loadpoints.
+	}
+}
+
 func (site *Site) optimizerUpdateAsync(battery []measurement) {
 	var err error
 
-	if time.Since(updated) < 2*time.Minute {
+	// We want to avoid too much on/off cycling of the charging process,
+	// especially for evs. This is hard to model in the optimizer, so we simply
+	// limit the frequency of the optimizer updates to only once per quarter-hour.
+	now := time.Now()
+	startTimeQuarterHour := previousRunStartTime.Unix() / (15 * 60)
+	nowQuarterHour := now.Unix() / (15 * 60)
+	if startTimeQuarterHour == nowQuarterHour {
 		return
 	}
 
 	if !mu.CompareAndSwap(0, 1) {
 		return
 	}
+
+	previousRunStartTime = time.Now()
 
 	defer func() {
 		updated = time.Now()
@@ -89,6 +170,20 @@ func (site *Site) optimizerUpdate(battery []measurement) error {
 	solar := currentRates(site.GetTariff(api.TariffUsageSolar))
 	grid := currentRates(site.GetTariff(api.TariffUsageGrid))
 	feedIn := currentRates(site.GetTariff(api.TariffUsageFeedIn))
+
+	if len(solar) == 0 {
+		// If solar is empty, copy the grid time slots but with Value 0
+		if len(grid) > 0 {
+			solar = make(api.Rates, len(grid))
+			for i, slot := range grid {
+				solar[i] = api.Rate{
+					Start: slot.Start,
+					End:   slot.End,
+					Value: 0,
+				}
+			}
+		}
+	}
 
 	minLen := lo.Min([]int{len(grid), len(feedIn), len(solar)})
 	if minLen < 8 {
@@ -137,6 +232,9 @@ func (site *Site) optimizerUpdate(battery []measurement) error {
 	details := responseDetails{
 		Timestamps: asTimestamps(dt),
 	}
+
+	// Track loadpoints in the order they're added to match with response by index
+	submittedLoadpoints := make([]loadpoint.API, 0)
 
 	for _, lp := range site.Loadpoints() {
 		// ignore disconnected loadpoints
@@ -197,23 +295,26 @@ func (site *Site) optimizerUpdate(battery []measurement) error {
 
 		var demand []float32
 
-		switch lp.GetMode() {
-		case api.ModeOff:
-			// disable charging
-			bat.CMax = 0
+		// Akkuplan edit: Removing this switch: Since we are using the mode to
+		// EXECUTE the optimization behaviour, we cannot use it to read user intent.
+		// We pretent that the user is always in PV surplus mode.		
+		switch true { // switch lp.GetMode() {
+		// case api.ModeOff:
+		// 	// disable charging
+		// 	bat.CMax = 0
 
-		case api.ModeNow:
-			// forced max charging
-			demand = continuousDemand(lp, minLen)
+		// case api.ModeNow:
+		// 	// forced max charging
+		// 	demand = continuousDemand(lp, minLen)
 
-		case api.ModeMinPV:
-			// forced min charging
-			demand = continuousDemand(lp, minLen)
-			// add smartcost limit and plan goal, if configured
-			demand = applySmartCostLimit(lp, demand, grid, minLen)
-			site.applyPlanGoal(lp, &bat, minLen)
+		// case api.ModeMinPV:
+		// 	// forced min charging
+		// 	demand = continuousDemand(lp, minLen)
+		// 	// add smartcost limit and plan goal, if configured
+		// 	demand = applySmartCostLimit(lp, demand, grid, minLen)
+		// 	site.applyPlanGoal(lp, &bat, minLen)
 
-		case api.ModePV:
+		default: // case api.ModePV:
 			// add smartcost limit and plan goal, if configured
 			demand = applySmartCostLimit(lp, nil, grid, minLen)
 			site.applyPlanGoal(lp, &bat, minLen)
@@ -224,8 +325,8 @@ func (site *Site) optimizerUpdate(battery []measurement) error {
 		}
 
 		req.Batteries = append(req.Batteries, bat)
-
 		details.BatteryDetails = append(details.BatteryDetails, detail)
+		submittedLoadpoints = append(submittedLoadpoints, lp)
 	}
 
 	for i, b := range battery {
@@ -301,6 +402,9 @@ func (site *Site) optimizerUpdate(battery []measurement) error {
 		return fmt.Errorf("invalid status: %d", resp.StatusCode())
 	}
 
+	// Apply charging intent from optimization result to current quarter-hour
+	site.applyChargingIntent(resp.JSON200, submittedLoadpoints)
+
 	site.publish("evopt", struct {
 		Req     evopt.OptimizationInput  `json:"req"`
 		Res     evopt.OptimizationResult `json:"res"`
@@ -367,6 +471,13 @@ func (site *Site) homeProfile(minLen int) ([]float64, error) {
 	// kWh over last 30 days
 	profile, err := metrics.Profile(now.BeginningOfDay().AddDate(0, 0, -30))
 	if err != nil {
+		// If meter profile is incomplete (e.g., no grid meter or insufficient data),
+		// use a zero profile. This is acceptable for users without solar where
+		// charging costs are independent of home consumption patterns.
+		if errors.Is(err, metrics.ErrIncomplete) {
+			site.log.DEBUG.Println("meter profile incomplete, using zero home consumption profile")
+			return make([]float64, minLen), nil
+		}
 		return nil, err
 	}
 
